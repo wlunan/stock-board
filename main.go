@@ -259,6 +259,11 @@ var (
 	configMTime time.Time // config 文件最后修改时间，用于热加载
 	lastFetchOK bool      // 最近一次行情获取是否成功
 	windowHidden bool    // 窗口是否隐藏到托盘
+
+	// GDI 字体对象（全局缓存，避免每次 WM_PAINT 重建）
+	currentFont     uintptr // 当前使用的字体句柄
+	currentFontSize int      // 当前字体大小
+	fontMu          sync.Mutex // 保护字体对象的并发访问
 )
 
 func u16(s string) *uint16 {
@@ -278,6 +283,35 @@ func drawStr(hdc uintptr, x, y int32, s string) {
 
 func rgb(r, g, b byte) uint32 {
 	return uint32(r) | uint32(g)<<8 | uint32(b)<<16
+}
+
+// initFont 创建或重建字体对象。线程安全，可在字体大小变更时调用。
+func initFont(fontSize int) {
+	fontMu.Lock()
+	defer fontMu.Unlock()
+	if currentFont != 0 {
+		pDeleteObject.Call(currentFont)
+	}
+	currentFont, _, _ = pCreateFontW.Call(uintptr(fontSize), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+		1, 0, 0, 0, 0, uintptr(unsafe.Pointer(u16("SimSun"))))
+	currentFontSize = fontSize
+}
+
+// getFont 获取当前字体句柄（线程安全）
+func getFont() (uintptr, int) {
+	fontMu.Lock()
+	defer fontMu.Unlock()
+	return currentFont, currentFontSize
+}
+
+// releaseFont 释放字体对象，在窗口销毁时调用
+func releaseFont() {
+	fontMu.Lock()
+	defer fontMu.Unlock()
+	if currentFont != 0 {
+		pDeleteObject.Call(currentFont)
+		currentFont = 0
+	}
 }
 
 func getConfigPath() string {
@@ -1185,11 +1219,14 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), brush)
 		pDeleteObject.Call(brush)
 		configMu.RLock()
-		fontSize := config.FontSize
 		colorMode := config.ColorMode
 		configMu.RUnlock()
-		font, _, _ := pCreateFontW.Call(uintptr(fontSize), 0, 0, 0, FW_NORMAL, 0, 0, 0,
-			1, 0, 0, 0, 0, uintptr(unsafe.Pointer(u16("SimSun"))))
+		// 使用全局缓存的字体对象
+		font, fontSize := getFont()
+		if font == 0 {
+			pEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+			return 0
+		}
 		oldFont, _, _ := pSelectObject.Call(hdc, font)
 		stockMu.RLock()
 		stocks := make([]StockData, len(stockData))
@@ -1232,8 +1269,10 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		pSetTextColor.Call(hdc, 0x00555555)
 		drawStr(hdc, 10, y+6, time.Now().Format("15:04:05"))
-		pSelectObject.Call(hdc, oldFont)
-		pDeleteObject.Call(font)
+		// 恢复旧字体，不删除全局缓存的字体
+		if oldFont != 0 {
+			pSelectObject.Call(hdc, oldFont)
+		}
 		pEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		return 0
 	case WM_REFRESH_DONE:
@@ -1305,7 +1344,9 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			config.Width, config.Height = calcSize(len(config.Stocks), config.FontSize)
 			w, h := config.Width, config.Height
+			newFontSize := config.FontSize
 			configMu.Unlock()
+			initFont(newFontSize) // 重建字体
 			pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
 			pInvalidateRect.Call(uintptr(hwnd), 0, 1)
 			saveConfig()
@@ -1317,7 +1358,9 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			config.Width, config.Height = calcSize(len(config.Stocks), config.FontSize)
 			w, h := config.Width, config.Height
+			newFontSize := config.FontSize
 			configMu.Unlock()
+			initFont(newFontSize) // 重建字体
 			pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
 			pInvalidateRect.Call(uintptr(hwnd), 0, 1)
 			saveConfig()
@@ -1339,6 +1382,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				config.Width, config.Height = calcSize(len(config.Stocks), config.FontSize)
 				w, h := config.Width, config.Height
 				configMu.Unlock()
+				initFont(val) // 重建字体
 				pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
 				pInvalidateRect.Call(uintptr(hwnd), 0, 1)
 				saveConfig()
@@ -1364,6 +1408,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		saveConfig()
 		return 0
 	case WM_DESTROY:
+		releaseFont() // 释放全局字体对象
 		removeTrayIcon()
 		stopOnce.Do(func() { close(appDone) })
 		var rc RECT
@@ -1426,6 +1471,12 @@ func main() {
 	pShowWindow.Call(uintptr(hwnd), SW_SHOW)
 	pUpdateWindow.Call(uintptr(hwnd))
 	addTrayIcon()
+
+	// 初始化全局字体对象
+	configMu.RLock()
+	fontSize := config.FontSize
+	configMu.RUnlock()
+	initFont(fontSize)
 	go dataWorker()
 	var msg MSG
 	for {
