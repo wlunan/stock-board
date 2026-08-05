@@ -386,7 +386,9 @@ func loadConfig() {
 }
 
 func saveConfig() {
+	configMu.RLock()
 	data, _ := json.MarshalIndent(config, "", "  ")
+	configMu.RUnlock()
 	os.WriteFile(configPath, data, 0644)
 }
 
@@ -654,7 +656,10 @@ func refreshData() {
 	}
 }
 
-// reloadConfigIfChanged 检测 config.json 是否被外部修改，是则重新加载
+// reloadConfigIfChanged 检测 config.json 是否被外部修改，是则重新加载。
+// 合并策略：文件中的字段与内存中的字段逐个合并，避免任一方覆盖另一方的修改。
+// - 运行时状态字段（pos_x, pos_y, width, height）始终使用内存中的值（来自窗口实际状态）
+// - 配置字段（stocks, opacity, color_mode, font_size 等）两者都可能被修改，取非零值优先
 func reloadConfigIfChanged() bool {
 	fi, err := os.Stat(configPath)
 	if err != nil {
@@ -667,44 +672,67 @@ func reloadConfigIfChanged() bool {
 	if err != nil {
 		return false
 	}
-	var newCfg Config
-	if err := json.Unmarshal(data, &newCfg); err != nil || len(newCfg.Stocks) == 0 {
+	var fileCfg Config
+	if err := json.Unmarshal(data, &fileCfg); err != nil || len(fileCfg.Stocks) == 0 {
 		return false
 	}
-	configMu.RLock()
-	// 保留窗口位置等运行时状态
-	newCfg.PosX = config.PosX
-	newCfg.PosY = config.PosY
-	newCfg.Width = config.Width
-	newCfg.Height = config.Height
-	if newCfg.Opacity == 0 {
-		newCfg.Opacity = config.Opacity
-	}
-	if newCfg.ColorMode == "" {
-		newCfg.ColorMode = config.ColorMode
-	}
-	configMu.RUnlock()
-	if newCfg.SkipNonTradingHours == nil {
-		v := true
-		newCfg.SkipNonTradingHours = &v
-	}
 	configMu.Lock()
-	config = newCfg
+	// 运行时状态字段：始终使用内存中的值（窗口实际位置和大小）
+	fileCfg.PosX = config.PosX
+	fileCfg.PosY = config.PosY
+	fileCfg.Width = config.Width
+	fileCfg.Height = config.Height
+	// 配置字段：文件有值用文件的，文件无值保留内存的
+	if fileCfg.Opacity == 0 {
+		fileCfg.Opacity = config.Opacity
+	}
+	if fileCfg.ColorMode == "" {
+		fileCfg.ColorMode = config.ColorMode
+	}
+	if fileCfg.FontSize == 0 {
+		fileCfg.FontSize = config.FontSize
+	}
+	if fileCfg.RefreshInterval == 0 {
+		fileCfg.RefreshInterval = config.RefreshInterval
+	}
+	if !fileCfg.TopMost && config.TopMost {
+		fileCfg.TopMost = config.TopMost
+	}
+	if fileCfg.SkipNonTradingHours == nil {
+		if config.SkipNonTradingHours != nil {
+			fileCfg.SkipNonTradingHours = config.SkipNonTradingHours
+		} else {
+			v := true
+			fileCfg.SkipNonTradingHours = &v
+		}
+	}
+	config = fileCfg
 	configMu.Unlock()
 	configMTime = fi.ModTime()
-	// 更新窗口样式和大小
+	// 更新窗口样式（透明度、置顶等）和大小
 	updateWindowStyle()
 	configMu.RLock()
 	w, h := config.Width, config.Height
+	newFontSize := config.FontSize
 	configMu.RUnlock()
 	pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+	// 字体大小变更时重建字体
+	fontMu.Lock()
+	needFontRebuild := currentFontSize != newFontSize
+	fontMu.Unlock()
+	if needFontRebuild {
+		initFont(newFontSize)
+		pInvalidateRect.Call(uintptr(hwnd), 0, 1)
+	}
 	return true
 }
 
 func dataWorker() {
 	refreshData()
 	for {
+		configMu.RLock()
 		interval := time.Duration(config.RefreshInterval) * time.Second
+		configMu.RUnlock()
 		if interval < time.Second {
 			interval = 5 * time.Second
 		}
@@ -1345,20 +1373,24 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		stopOnce.Do(func() { close(appDone) })
 		var rc RECT
 		pGetWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
-		// 重新读取 config，避免覆盖用户在外部的修改
+		// 合并策略：以内存配置为基础，合并文件中可能的额外字段，再更新运行时状态
+		configMu.Lock()
+		config.PosX = int(rc.Left)
+		config.PosY = int(rc.Top)
+		config.Width = int(rc.Right - rc.Left)
+		config.Height = int(rc.Bottom - rc.Top)
+		// 尝试从文件读取用户可能在外部添加的新字段（如新股票）
 		data, err := os.ReadFile(configPath)
 		if err == nil {
 			var fileCfg Config
 			if json.Unmarshal(data, &fileCfg) == nil && len(fileCfg.Stocks) > 0 {
-				fileCfg.PosX = int(rc.Left)
-				fileCfg.PosY = int(rc.Top)
-				fileCfg.Width = int(rc.Right - rc.Left)
-				fileCfg.Height = int(rc.Bottom - rc.Top)
-				configMu.Lock()
-				config = fileCfg
-				configMu.Unlock()
+				// 如果文件中 Stocks 与内存不同，使用文件中的（用户可能在外部编辑器添加了股票）
+				if len(fileCfg.Stocks) != len(config.Stocks) {
+					config.Stocks = fileCfg.Stocks
+				}
 			}
 		}
+		configMu.Unlock()
 		saveConfig()
 		pPostQuitMessage.Call(0)
 		return 0
