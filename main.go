@@ -65,6 +65,10 @@ var (
 	pSendMessageA        = user32.NewProc("SendMessageA")
 	pMultiByteToWideChar = kernel32.NewProc("MultiByteToWideChar")
 
+	// 全局快捷键
+	pRegisterHotKey   = user32.NewProc("RegisterHotKey")
+	pUnregisterHotKey = user32.NewProc("UnregisterHotKey")
+
 	pSetBkMode        = gdi32.NewProc("SetBkMode")
 	pSetTextColor     = gdi32.NewProc("SetTextColor")
 	pCreateSolidBrush = gdi32.NewProc("CreateSolidBrush")
@@ -114,6 +118,8 @@ const (
 	MF_STRING        = 0x00000000
 	MF_SEPARATOR     = 0x00000800
 	WM_REFRESH_DONE  = WM_USER + 1
+	WM_HOTKEY        = 0x0312
+	HOTKEY_TOGGLE_ID = 1
 	MENU_TOPMOST     = 40001
 	MENU_OPACITY_UP  = 40002
 	MENU_OPACITY_DOWN= 40003
@@ -238,6 +244,7 @@ type Config struct {
 	RefreshInterval int         `json:"refresh_interval"` // 刷新间隔（秒），默认 30
 	FontSize        int         `json:"font_size"`        // 字体大小，默认 18
 	SkipNonTradingHours *bool   `json:"skip_non_trading_hours,omitempty"` // true=非交易时段不刷新(默认), false=始终刷新
+	HotkeyToggle        string  `json:"hotkey_toggle,omitempty"`          // 显示/隐藏快捷键，默认 "Ctrl+Shift+H"
 }
 
 var (
@@ -311,6 +318,52 @@ func releaseFont() {
 		pDeleteObject.Call(currentFont)
 		currentFont = 0
 	}
+}
+
+// parseHotkey 将字符串如 "Ctrl+Shift+H" 解析为 modifier 和 vk 值
+// 返回 (MOD_CONTROL|MOD_SHIFT, 'H', true) 或 (0, 0, false)
+func parseHotkey(s string) (mod uint32, vk uint32, ok bool) {
+	if s == "" {
+		return 0, 0, false
+	}
+	parts := strings.Split(strings.ToLower(s), "+")
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		switch p {
+		case "ctrl", "control":
+			mod |= 0x0002 // MOD_CONTROL
+		case "shift":
+			mod |= 0x0004 // MOD_SHIFT
+		case "alt":
+			mod |= 0x0001 // MOD_ALT
+		case "win":
+			mod |= 0x0008 // MOD_WIN
+		default:
+			if len(p) == 1 {
+				vk = uint32(strings.ToUpper(p)[0])
+			} else {
+				return 0, 0, false
+			}
+		}
+	}
+	if mod == 0 || vk == 0 {
+		return 0, 0, false
+	}
+	return mod, vk, true
+}
+
+// registerGlobalHotkey 注册全局快捷键
+func registerGlobalHotkey(hwnd uintptr, hotkeyStr string) {
+	mod, vk, ok := parseHotkey(hotkeyStr)
+	if !ok {
+		return
+	}
+	pRegisterHotKey.Call(hwnd, HOTKEY_TOGGLE_ID, uintptr(mod), uintptr(vk))
+}
+
+// unregisterGlobalHotkey 注销全局快捷键
+func unregisterGlobalHotkey(hwnd uintptr) {
+	pUnregisterHotKey.Call(hwnd, HOTKEY_TOGGLE_ID)
 }
 
 func getConfigPath() string {
@@ -1076,6 +1129,14 @@ func showMenu() {
 	pAppendMenuW.Call(menu, MF_STRING, MENU_REFRESH, uintptr(unsafe.Pointer(u16("\u5237\u65b0"))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_SETTINGS, uintptr(unsafe.Pointer(u16("\u7f16\u8f91\u80a1\u7968..."))))
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
+	// \u663e\u793a\u5168\u5c40\u5feb\u6377\u952e\u63d0\u793a
+	hotkeyStr := "Ctrl+Shift+H"
+	if config.HotkeyToggle != "" {
+		hotkeyStr = config.HotkeyToggle
+	}
+	hotkeyLabel := fmt.Sprintf("\u5feb\u6377\u952e: %s (\u663e\u793a/\u9690\u85cf)", hotkeyStr)
+	pAppendMenuW.Call(menu, 0x00000003, 0, uintptr(unsafe.Pointer(u16(hotkeyLabel)))) // MF_GRAYED|MF_STRING
+	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	pAppendMenuW.Call(menu, MF_STRING, MENU_TRAY_SHOW, uintptr(unsafe.Pointer(u16("\u6700\u5c0f\u5316\u5230\u6258\u76d8"))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_ABOUT, uintptr(unsafe.Pointer(u16("\u5173\u4e8e"))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_EXIT, uintptr(unsafe.Pointer(u16("\u9000\u51fa"))))
@@ -1424,6 +1485,11 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				uintptr(unsafe.Pointer(u16("关于"))), 0)
 		}
 		return 0
+	case WM_HOTKEY:
+		if wParam == HOTKEY_TOGGLE_ID {
+			toggleWindowVisibility()
+		}
+		return 0
 	case WM_EXITSIZEMOVE:
 		// 拖拽/缩放结束，立即保存窗口位置和大小
 		var rc RECT
@@ -1437,6 +1503,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		saveConfig()
 		return 0
 	case WM_DESTROY:
+		unregisterGlobalHotkey(uintptr(hwnd)) // 注销全局快捷键
 		releaseFont() // 释放全局字体对象
 		removeTrayIcon()
 		stopOnce.Do(func() { close(appDone) })
@@ -1505,6 +1572,15 @@ func main() {
 	pShowWindow.Call(uintptr(hwnd), SW_SHOW)
 	pUpdateWindow.Call(uintptr(hwnd))
 	addTrayIcon()
+
+	// 注册全局快捷键
+	configMu.RLock()
+	hotkeyStr := config.HotkeyToggle
+	configMu.RUnlock()
+	if hotkeyStr == "" {
+		hotkeyStr = "Ctrl+Shift+H"
+	}
+	registerGlobalHotkey(uintptr(hwnd), hotkeyStr)
 
 	// 初始化全局字体对象
 	configMu.RLock()
