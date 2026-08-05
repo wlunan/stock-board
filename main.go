@@ -250,6 +250,7 @@ var (
 	stockData  []StockData
 	stockMu    sync.RWMutex
 	config     Config
+	configMu   sync.RWMutex // 保护 config 读写
 	configPath string
 	httpClient = &http.Client{Timeout: 8 * time.Second}
 	refreshMu  sync.Mutex
@@ -320,34 +321,42 @@ func loadConfig() {
 	configPath = getConfigPath()
 	data, err := os.ReadFile(configPath)
 	if err != nil {
+		configMu.Lock()
 		config = defaultConfig()
+		configMu.Unlock()
 		saveConfig()
 		return
 	}
-	if err := json.Unmarshal(data, &config); err != nil || len(config.Stocks) == 0 {
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil || len(cfg.Stocks) == 0 {
+		configMu.Lock()
 		config = defaultConfig()
+		configMu.Unlock()
 		saveConfig()
 		return
 	}
-	if config.Opacity == 0 {
-		config.Opacity = 220
+	if cfg.Opacity == 0 {
+		cfg.Opacity = 220
 	}
-	if config.ColorMode == "" {
-		config.ColorMode = "red_up"
+	if cfg.ColorMode == "" {
+		cfg.ColorMode = "red_up"
 	}
-	if config.Width == 0 || config.Height == 0 {
-		config.Width, config.Height = calcSize(len(config.Stocks), config.FontSize)
+	if cfg.Width == 0 || cfg.Height == 0 {
+		cfg.Width, cfg.Height = calcSize(len(cfg.Stocks), cfg.FontSize)
 	}
-	if config.RefreshInterval < 1 {
-		config.RefreshInterval = 30
+	if cfg.RefreshInterval < 1 {
+		cfg.RefreshInterval = 30
 	}
-	if config.FontSize < 10 {
-		config.FontSize = 18
+	if cfg.FontSize < 10 {
+		cfg.FontSize = 18
 	}
-	if config.SkipNonTradingHours == nil {
+	if cfg.SkipNonTradingHours == nil {
 		v := true
-		config.SkipNonTradingHours = &v
+		cfg.SkipNonTradingHours = &v
 	}
+	configMu.Lock()
+	config = cfg
+	configMu.Unlock()
 	// 记录文件修改时间
 	if fi, err := os.Stat(configPath); err == nil {
 		configMTime = fi.ModTime()
@@ -376,7 +385,10 @@ func decodeSinaBody(body []byte) string {
 }
 
 func isAShareTradingTime() bool {
-	if !*config.SkipNonTradingHours {
+	configMu.RLock()
+	skip := config.SkipNonTradingHours
+	configMu.RUnlock()
+	if skip == nil || !*skip {
 		return true
 	}
 	now := time.Now()
@@ -390,7 +402,10 @@ func isAShareTradingTime() bool {
 }
 
 func isHKTradingTime() bool {
-	if !*config.SkipNonTradingHours {
+	configMu.RLock()
+	skip := config.SkipNonTradingHours
+	configMu.RUnlock()
+	if skip == nil || !*skip {
 		return true
 	}
 	now := time.Now()
@@ -404,7 +419,10 @@ func isHKTradingTime() bool {
 }
 
 func isGoldTradingTime() bool {
-	if !*config.SkipNonTradingHours {
+	configMu.RLock()
+	skip := config.SkipNonTradingHours
+	configMu.RUnlock()
+	if skip == nil || !*skip {
 		return true
 	}
 	now := time.Now()
@@ -527,11 +545,16 @@ func refreshData() {
 	}
 	defer refreshMu.Unlock()
 
+	// 复制 config 快照，避免并发访问
+	configMu.RLock()
+	stocks := config.Stocks
+	configMu.RUnlock()
+
 	var aShareCodes []string
 	var hkCodes []string
 	var goldIndices []int
 	nameMap := make(map[string]string)
-	for i, s := range config.Stocks {
+	for i, s := range stocks {
 		switch {
 		case s.Code == "gold_rmb":
 			goldIndices = append(goldIndices, i)
@@ -573,8 +596,21 @@ func refreshData() {
 		return
 	}
 
-	newStocks := make([]StockData, len(config.Stocks))
-	for i, s := range config.Stocks {
+	// 保留已有数据，仅更新本次成功获取的品种
+	stockMu.RLock()
+	existing := make([]StockData, len(stockData))
+	copy(existing, stockData)
+	stockMu.RUnlock()
+
+	// 以已有数据为基础，确保 stocks 长度一致
+	newStocks := make([]StockData, len(stocks))
+	for i := range stocks {
+		if i < len(existing) {
+			newStocks[i] = existing[i]
+		}
+	}
+
+	for i, s := range stocks {
 		switch {
 		case s.Code == "gold_rmb":
 			if fetchGold {
@@ -631,6 +667,7 @@ func reloadConfigIfChanged() bool {
 	if err := json.Unmarshal(data, &newCfg); err != nil || len(newCfg.Stocks) == 0 {
 		return false
 	}
+	configMu.RLock()
 	// 保留窗口位置等运行时状态
 	newCfg.PosX = config.PosX
 	newCfg.PosY = config.PosY
@@ -642,15 +679,21 @@ func reloadConfigIfChanged() bool {
 	if newCfg.ColorMode == "" {
 		newCfg.ColorMode = config.ColorMode
 	}
-	config = newCfg
-	if config.SkipNonTradingHours == nil {
+	configMu.RUnlock()
+	if newCfg.SkipNonTradingHours == nil {
 		v := true
-		config.SkipNonTradingHours = &v
+		newCfg.SkipNonTradingHours = &v
 	}
+	configMu.Lock()
+	config = newCfg
+	configMu.Unlock()
 	configMTime = fi.ModTime()
 	// 更新窗口样式和大小
 	updateWindowStyle()
-	pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(config.Width), uintptr(config.Height), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+	configMu.RLock()
+	w, h := config.Width, config.Height
+	configMu.RUnlock()
+	pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
 	return true
 }
 
@@ -674,15 +717,19 @@ func dataWorker() {
 }
 
 func updateWindowStyle() {
+	configMu.RLock()
+	topMost := config.TopMost
+	opacity := config.Opacity
+	configMu.RUnlock()
 	exStyle := WS_EX_LAYERED | WS_EX_TOOLWINDOW
-	if config.TopMost {
+	if topMost {
 		exStyle |= WS_EX_TOPMOST
 	}
 	pSetWindowLongW.Call(uintptr(hwnd), uintptr(^uintptr(19)), uintptr(exStyle))
-	pSetLayeredWindow.Call(uintptr(hwnd), 0, uintptr(config.Opacity), LWA_ALPHA)
+	pSetLayeredWindow.Call(uintptr(hwnd), 0, uintptr(opacity), LWA_ALPHA)
 	// 用 SetWindowPos 实际改变 Z 序（仅改 style 不会生效）
 	hwndInsertAfter := ^uintptr(1) // HWND_NOTOPMOST
-	if config.TopMost {
+	if topMost {
 		hwndInsertAfter = ^uintptr(0) // HWND_TOPMOST
 	}
 	pSetWindowPos.Call(uintptr(hwnd), hwndInsertAfter, 0, 0, 0, 0, 0x0003) // SWP_NOMOVE|SWP_NOSIZE
@@ -766,8 +813,11 @@ func inputOpacity(parent windows.Handle) int {
 		0x50000000, 10, 10, 230, 20, dlg, 0, hInst, 0)
 
 	// 输入框
+	configMu.RLock()
+	opacityVal := config.Opacity
+	configMu.RUnlock()
 	editHwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("EDIT"))),
-		uintptr(unsafe.Pointer(u16(fmt.Sprintf("%d", config.Opacity)))),
+		uintptr(unsafe.Pointer(u16(fmt.Sprintf("%d", opacityVal)))),
 		0x50810080, // WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER|ES_AUTOHSCROLL
 		10, 35, 230, 24, dlg, uintptr(editID), hInst, 0)
 	// 全选文本
@@ -875,8 +925,11 @@ func inputFontSize(parent windows.Handle) int {
 		uintptr(unsafe.Pointer(u16("字体大小 (10-48，默认 18):"))),
 		0x50000000, 10, 10, 230, 20, dlg, 0, hInst, 0)
 
+	configMu.RLock()
+	fontSizeVal := config.FontSize
+	configMu.RUnlock()
 	editHwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("EDIT"))),
-		uintptr(unsafe.Pointer(u16(fmt.Sprintf("%d", config.FontSize)))),
+		uintptr(unsafe.Pointer(u16(fmt.Sprintf("%d", fontSizeVal)))),
 		0x50810080,
 		10, 35, 230, 24, dlg, uintptr(editID), hInst, 0)
 	pSendMessageW.Call(editHwnd, 0x00B1, 0, 0x7FFFFFFF)
@@ -909,9 +962,13 @@ func inputFontSize(parent windows.Handle) int {
 }
 
 func showMenu() {
+	configMu.RLock()
+	topMost := config.TopMost
+	colorMode := config.ColorMode
+	configMu.RUnlock()
 	menu, _, _ := pCreatePopupMenu.Call()
 	topText := "\u7f6e\u9876: \u5173"
-	if config.TopMost {
+	if topMost {
 		topText = "\u7f6e\u9876: \u5f00"
 	}
 	pAppendMenuW.Call(menu, MF_STRING, MENU_TOPMOST, uintptr(unsafe.Pointer(u16(topText))))
@@ -922,7 +979,7 @@ func showMenu() {
 	pAppendMenuW.Call(menu, MF_STRING, MENU_SCALE_DOWN, uintptr(unsafe.Pointer(u16("\u7f29\u5c0f"))))
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	colorText := "\u6da8\u8dcc\u989c\u8272: \u6da8\u7ea2\u8dcc\u7eff"
-	if config.ColorMode == "green_up" {
+	if colorMode == "green_up" {
 		colorText = "\u6da8\u8dcc\u989c\u8272: \u6da8\u7eff\u8dcc\u7ea2"
 	}
 	pAppendMenuW.Call(menu, MF_STRING, MENU_COLOR_MODE, uintptr(unsafe.Pointer(u16(colorText))))
@@ -1083,7 +1140,11 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		brush, _, _ := pCreateSolidBrush.Call(uintptr(rgb(22, 22, 38)))
 		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), brush)
 		pDeleteObject.Call(brush)
-		font, _, _ := pCreateFontW.Call(uintptr(config.FontSize), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+		configMu.RLock()
+		fontSize := config.FontSize
+		colorMode := config.ColorMode
+		configMu.RUnlock()
+		font, _, _ := pCreateFontW.Call(uintptr(fontSize), 0, 0, 0, FW_NORMAL, 0, 0, 0,
 			1, 0, 0, 0, 0, uintptr(unsafe.Pointer(u16("SimSun"))))
 		oldFont, _, _ := pSelectObject.Call(hdc, font)
 		stockMu.RLock()
@@ -1091,7 +1152,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		copy(stocks, stockData)
 		fetchOK := lastFetchOK
 		stockMu.RUnlock()
-		lineH := int32(config.FontSize + 4) // 行高 = 字体 + 间距
+		lineH := int32(fontSize + 4) // 行高 = 字体 + 间距
 		y := int32(10)
 		// 网络错误提示
 		if !fetchOK && len(stocks) > 0 {
@@ -1104,13 +1165,13 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			sign := " "
 			if s.ChangePct > 0 {
 				sign = "+"
-				if config.ColorMode == "green_up" {
+				if colorMode == "green_up" {
 					color = 0x0000CC66 // 涨绿
 				} else {
 					color = 0x006666FF // 涨红
 				}
 			} else if s.ChangePct < 0 {
-				if config.ColorMode == "green_up" {
+				if colorMode == "green_up" {
 					color = 0x006666FF // 跌红
 				} else {
 					color = 0x0000CC66 // 跌绿
@@ -1118,8 +1179,8 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			pSetTextColor.Call(hdc, uintptr(color))
 			nameX := int32(10)
-			priceX := int32(10 + config.FontSize*8)  // 名称列宽约 8 个字符
-			changeX := int32(10 + config.FontSize*14) // 涨跌幅列
+			priceX := int32(10 + fontSize*8)  // 名称列宽约 8 个字符
+			changeX := int32(10 + fontSize*14) // 涨跌幅列
 			drawStr(hdc, nameX, y, s.Name)
 			drawStr(hdc, priceX, y, fmt.Sprintf("%.3f", s.Price))
 			drawStr(hdc, changeX, y, fmt.Sprintf("%s%.2f%%", sign, s.ChangePct))
@@ -1139,15 +1200,20 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		yPos := int32(lParam >> 16) // 高16位是 y 坐标
 		stockMu.RLock()
 		n := len(stockData)
-		codes := make([]string, len(config.Stocks))
-		for i, s := range config.Stocks {
+		fetchOK := lastFetchOK
+		stockMu.RUnlock()
+		configMu.RLock()
+		fontSize := config.FontSize
+		stocks := config.Stocks
+		configMu.RUnlock()
+		codes := make([]string, len(stocks))
+		for i, s := range stocks {
 			codes[i] = s.Code
 		}
-		stockMu.RUnlock()
 		// 起始 y=10，行高 = fontSize+4，如果网络异常则第一行是提示
 		startY := int32(10)
-		lineH := int32(config.FontSize + 4)
-		if !lastFetchOK && n > 0 {
+		lineH := int32(fontSize + 4)
+		if !fetchOK && n > 0 {
 			startY += lineH
 		}
 		if n > 0 && yPos >= startY {
@@ -1169,13 +1235,17 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		case MENU_EXIT, MENU_TRAY_EXIT:
 			pDestroyWindow.Call(uintptr(hwnd))
 		case MENU_TOPMOST:
+			configMu.Lock()
 			config.TopMost = !config.TopMost
+			configMu.Unlock()
 			updateWindowStyle()
 			saveConfig()
 		case MENU_OPACITY_SET:
 			val := inputOpacity(hwnd)
 			if val >= 0 {
+				configMu.Lock()
 				config.Opacity = val
+				configMu.Unlock()
 				updateWindowStyle()
 				saveConfig()
 			}
@@ -1184,35 +1254,48 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		case MENU_SETTINGS:
 			go openSettings()
 		case MENU_SCALE_UP:
-			config.Width = int(float64(config.Width) * 1.2)
-			config.Height = int(float64(config.Height) * 1.2)
-			pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(config.Width), uintptr(config.Height), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+			configMu.Lock()
+			config.FontSize = int(float64(config.FontSize) * 1.2)
+			if config.FontSize > 48 {
+				config.FontSize = 48
+			}
+			config.Width, config.Height = calcSize(len(config.Stocks), config.FontSize)
+			w, h := config.Width, config.Height
+			configMu.Unlock()
+			pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+			pInvalidateRect.Call(uintptr(hwnd), 0, 1)
 			saveConfig()
 		case MENU_SCALE_DOWN:
-			config.Width = int(float64(config.Width) / 1.2)
-			config.Height = int(float64(config.Height) / 1.2)
-			if config.Width < 200 {
-				config.Width = 200
+			configMu.Lock()
+			config.FontSize = int(float64(config.FontSize) / 1.2)
+			if config.FontSize < 10 {
+				config.FontSize = 10
 			}
-			if config.Height < 60 {
-				config.Height = 60
-			}
-			pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(config.Width), uintptr(config.Height), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+			config.Width, config.Height = calcSize(len(config.Stocks), config.FontSize)
+			w, h := config.Width, config.Height
+			configMu.Unlock()
+			pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+			pInvalidateRect.Call(uintptr(hwnd), 0, 1)
 			saveConfig()
 		case MENU_COLOR_MODE:
+			configMu.Lock()
 			if config.ColorMode == "red_up" {
 				config.ColorMode = "green_up"
 			} else {
 				config.ColorMode = "red_up"
 			}
+			configMu.Unlock()
 			pInvalidateRect.Call(uintptr(hwnd), 0, 1)
 			saveConfig()
 		case MENU_FONT_SIZE:
 			val := inputFontSize(hwnd)
 			if val >= 0 {
+				configMu.Lock()
 				config.FontSize = val
 				config.Width, config.Height = calcSize(len(config.Stocks), config.FontSize)
-				pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(config.Width), uintptr(config.Height), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+				w, h := config.Width, config.Height
+				configMu.Unlock()
+				pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
 				pInvalidateRect.Call(uintptr(hwnd), 0, 1)
 				saveConfig()
 			}
@@ -1228,10 +1311,12 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		// 拖拽/缩放结束，立即保存窗口位置和大小
 		var rc RECT
 		pGetWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+		configMu.Lock()
 		config.PosX = int(rc.Left)
 		config.PosY = int(rc.Top)
 		config.Width = int(rc.Right - rc.Left)
 		config.Height = int(rc.Bottom - rc.Top)
+		configMu.Unlock()
 		saveConfig()
 		return 0
 	case WM_DESTROY:
@@ -1248,7 +1333,9 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				fileCfg.PosY = int(rc.Top)
 				fileCfg.Width = int(rc.Right - rc.Left)
 				fileCfg.Height = int(rc.Bottom - rc.Top)
+				configMu.Lock()
 				config = fileCfg
+				configMu.Unlock()
 			}
 		}
 		saveConfig()
@@ -1273,20 +1360,25 @@ func main() {
 		LpszClassName: className,
 	}
 	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	configMu.RLock()
 	exStyle := WS_EX_LAYERED | WS_EX_TOOLWINDOW
 	if config.TopMost {
 		exStyle |= WS_EX_TOPMOST
 	}
+ posX, posY := config.PosX, config.PosY
+ winW, winH := config.Width, config.Height
+ opacity := config.Opacity
+	configMu.RUnlock()
 	ret, _, _ := pCreateWindowExW.Call(
 		uintptr(exStyle),
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(windowTitle)),
 		WS_POPUP|WS_VISIBLE|WS_THICKFRAME,
-		uintptr(config.PosX), uintptr(config.PosY), uintptr(config.Width), uintptr(config.Height),
+		uintptr(posX), uintptr(posY), uintptr(winW), uintptr(winH),
 		0, 0, hInst, 0,
 	)
 	hwnd = windows.Handle(ret)
-	pSetLayeredWindow.Call(uintptr(hwnd), 0, uintptr(config.Opacity), LWA_ALPHA)
+	pSetLayeredWindow.Call(uintptr(hwnd), 0, uintptr(opacity), LWA_ALPHA)
 	pShowWindow.Call(uintptr(hwnd), SW_SHOW)
 	pUpdateWindow.Call(uintptr(hwnd))
 	addTrayIcon()
