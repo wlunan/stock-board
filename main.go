@@ -418,6 +418,9 @@ func isAShareTradingTime() bool {
 	if wd == time.Saturday || wd == time.Sunday {
 		return false
 	}
+	if isHoliday(now) {
+		return false
+	}
 	h, m := now.Hour(), now.Minute()
 	min := h*60 + m
 	return (min >= 9*60+30 && min < 11*60+30) || (min >= 13*60 && min < 15*60)
@@ -435,9 +438,23 @@ func isHKTradingTime() bool {
 	if wd == time.Saturday || wd == time.Sunday {
 		return false
 	}
+	if isHoliday(now) {
+		return false
+	}
 	h, m := now.Hour(), now.Minute()
 	min := h*60 + m
 	return (min >= 9*60+30 && min < 12*60) || (min >= 13*60 && min < 16*60)
+}
+
+// isMarketClosed 判断当前是否为休市时段（周末或节假日），用于 UI 显示"休市"状态。
+// 当 skip_non_trading_hours=false（始终刷新）时仍可能返回 true，表示虽然在刷新但市场已收盘。
+func isMarketClosed() bool {
+	now := time.Now()
+	wd := now.Weekday()
+	if wd == time.Saturday || wd == time.Sunday {
+		return true
+	}
+	return isHoliday(now)
 }
 
 // fetchWithRetry 执行 HTTP 请求，支持指数退避重试。
@@ -1144,6 +1161,12 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		stockMu.RUnlock()
 		lineH := int32(fontSize + 4) // 行高 = 字体 + 间距
 		y := int32(10)
+		// 休市提示（节假日/周末）
+		if isMarketClosed() {
+			pSetTextColor.Call(hdc, 0x0000CCFF) // 黄色
+			drawStr(hdc, 10, y, "休市")
+			y += lineH
+		}
 		// 网络错误提示
 		if !fetchOK && len(stocks) > 0 {
 			pSetTextColor.Call(hdc, 0x006666FF)
