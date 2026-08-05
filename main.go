@@ -143,9 +143,13 @@ const (
 	NIF_MESSAGE      = 0x00000001
 	NIF_ICON         = 0x00000002
 	NIF_TIP          = 0x00000004
+	NIF_INFO         = 0x00000010 // 气泡通知标志
 	SW_HIDE          = 0
 	SW_RESTORE       = 9
 	IDI_APPLICATION  = 32512
+	NIIF_INFO        = 0x00000001 // 信息图标
+	NIIF_WARNING     = 0x00000002 // 警告图标
+	NIIF_ERROR       = 0x00000003 // 错误图标
 )
 
 type WNDCLASSEXW struct {
@@ -190,8 +194,10 @@ type PAINTSTRUCT struct {
 }
 
 type StockItem struct {
-	Code string `json:"code"`
-	Name string `json:"name"`
+	Code        string  `json:"code"`
+	Name        string  `json:"name"`
+	AlertUpPct  float64 `json:"alert_up_pct,omitempty"`  // 涨幅预警阈值（百分比），如 3.0 表示涨幅超过 3% 时触发
+	AlertDownPct float64 `json:"alert_down_pct,omitempty"` // 跌幅预警阈值（百分比），如 -3.0 表示跌幅超过 3% 时触发
 }
 
 type StockData struct {
@@ -248,6 +254,10 @@ var (
 	configMTime time.Time // config 文件最后修改时间，用于热加载
 	lastFetchOK bool      // 最近一次行情获取是否成功
 	windowHidden bool    // 窗口是否隐藏到托盘
+
+	// 价格预警状态跟踪：key=股票代码, value=true 表示已触发过预警
+	alertTriggered map[string]bool
+	alertMu        sync.Mutex // 保护 alertTriggered 的并发访问
 
 	// GDI 字体对象（全局缓存，避免每次 WM_PAINT 重建）
 	currentFont     uintptr // 当前使用的字体句柄
@@ -646,6 +656,9 @@ func refreshData() {
 	stockData = newStocks
 	lastFetchOK = len(data) > 0
 	stockMu.Unlock()
+
+	// 检查价格预警
+	checkAlerts(stocks, newStocks)
 	select {
 	case <-appDone:
 		return
@@ -653,6 +666,49 @@ func refreshData() {
 	}
 	if hwnd != 0 {
 		pPostMessageW.Call(uintptr(hwnd), WM_REFRESH_DONE, 0, 0)
+	}
+}
+
+// checkAlerts 检查价格预警阈值，触发时显示托盘气泡通知。
+// 支防重复触发：同一阈值触发后标记为已触发，价格回归阈值内后重置。
+func checkAlerts(stocks []StockItem, newStocks []StockData) {
+	alertMu.Lock()
+	defer alertMu.Unlock()
+
+	for i, s := range stocks {
+		if i >= len(newStocks) {
+			continue
+		}
+		sd := newStocks[i]
+		if sd.ChangePct == 0 {
+			continue // 无涨跌幅数据，跳过
+		}
+
+		key := s.Code
+		triggered := alertTriggered[key]
+
+		// 检查涨幅预警
+		if s.AlertUpPct > 0 && sd.ChangePct >= s.AlertUpPct {
+			if !triggered {
+				alertTriggered[key] = true
+				title := fmt.Sprintf("涨幅预警: %s", sd.Name)
+				msg := fmt.Sprintf("当前涨幅 %.2f%%，已超过阈值 %.2f%%", sd.ChangePct, s.AlertUpPct)
+				go showTrayNotification(title, msg, NIIF_INFO)
+			}
+		} else if s.AlertDownPct < 0 && sd.ChangePct <= s.AlertDownPct {
+			// 检查跌幅预警
+			if !triggered {
+				alertTriggered[key] = true
+				title := fmt.Sprintf("跌幅预警: %s", sd.Name)
+				msg := fmt.Sprintf("当前跌幅 %.2f%%，已超过阈值 %.2f%%", sd.ChangePct, s.AlertDownPct)
+				go showTrayNotification(title, msg, NIIF_WARNING)
+			}
+		} else {
+			// 价格回归阈值内，重置已触发状态
+			if triggered {
+				alertTriggered[key] = false
+			}
+		}
 	}
 }
 
@@ -1083,6 +1139,19 @@ func removeTrayIcon() {
 	pShellNotifyIcon.Call(NIM_DELETE, uintptr(unsafe.Pointer(&nid)))
 }
 
+// showTrayNotification 显示系统托盘气泡通知
+func showTrayNotification(title, message string, icon uint32) {
+	var nid NOTIFYICONDATA
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = uintptr(hwnd)
+	nid.UID = 1
+	nid.UFlags = NIF_INFO
+	nid.DwInfoFlags = icon
+	copy(nid.SzInfoTitle[:], u16s(title))
+	copy(nid.SzInfo[:], u16s(message))
+	pShellNotifyIcon.Call(NIM_MODIFY, uintptr(unsafe.Pointer(&nid)))
+}
+
 // toggleWindowVisibility 切换窗口显示/隐藏
 func toggleWindowVisibility() {
 	if windowHidden {
@@ -1401,6 +1470,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 
 func main() {
 	runtime.LockOSThread()
+	alertTriggered = make(map[string]bool)
 	loadConfig()
 	className := u16("StockBoardV4")
 	windowTitle := u16("Stock Board")
