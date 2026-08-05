@@ -450,9 +450,44 @@ func isGoldTradingTime() bool {
 	return min < 6*60
 }
 
+// fetchWithRetry 执行 HTTP 请求，支持指数退避重试。
+// totalTimeout 限制所有尝试的总耗时；返回的 Response.Body 由调用方负责关闭。
+func fetchWithRetry(reqFunc func() (*http.Response, error), maxRetries int, totalTimeout time.Duration) (*http.Response, error) {
+	var lastErr error
+	deadline := time.Now().Add(totalTimeout)
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			// 指数退避: 1s, 2s, 4s...
+			delay := time.Duration(1<<uint(attempt-1)) * time.Second
+			if time.Now().Add(delay).After(deadline) {
+				break
+			}
+			time.Sleep(delay)
+		}
+		resp, err := reqFunc()
+		if err != nil {
+			lastErr = err
+			continue // 网络超时、连接失败等，重试
+		}
+		if resp.StatusCode == http.StatusOK {
+			return resp, nil // 成功，由调用方读取并关闭 Body
+		}
+		resp.Body.Close()
+		lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return nil, lastErr // 客户端错误不重试
+		}
+		// 5xx 服务端错误继续重试
+	}
+	return nil, fmt.Errorf("after %d retries: %w", maxRetries, lastErr)
+}
+
 func fetchGoldPrice() StockData {
 	var sd StockData
-	resp, err := httpClient.Get("https://tmini.net/api/gold-price?type=json")
+	reqFunc := func() (*http.Response, error) {
+		return httpClient.Get("https://tmini.net/api/gold-price?type=json")
+	}
+	resp, err := fetchWithRetry(reqFunc, 2, 15*time.Second)
 	if err != nil {
 		return sd
 	}
@@ -467,7 +502,13 @@ func fetchGoldPrice() StockData {
 	}
 	// 取第一个品种（今日金价）
 	m := gr.Metals[0]
-	todayPrice, _ := strconv.ParseFloat(m.TodayPrice, 64)
+	if m.TodayPrice == "" {
+		return sd // API 返回空价格，视为无效数据
+	}
+	todayPrice, err := strconv.ParseFloat(m.TodayPrice, 64)
+	if err != nil || todayPrice <= 0 {
+		return sd // 价格解析失败或非正数，视为无效数据
+	}
 	sd.Name = "黄金(人民币)"
 	sd.Price = todayPrice
 	// 该 API 不提供昨日价格，无法计算真实涨跌幅
@@ -480,13 +521,16 @@ func fetchSinaData(codes []string) map[string]StockData {
 		return result
 	}
 	url := fmt.Sprintf("https://hq.sinajs.cn/list=%s", strings.Join(codes, ","))
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return result
+	reqFunc := func() (*http.Response, error) {
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Referer", "https://finance.sina.com.cn")
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		return httpClient.Do(req)
 	}
-	req.Header.Set("Referer", "https://finance.sina.com.cn")
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-	resp, err := httpClient.Do(req)
+	resp, err := fetchWithRetry(reqFunc, 2, 15*time.Second)
 	if err != nil {
 		return result
 	}
