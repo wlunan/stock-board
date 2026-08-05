@@ -270,6 +270,10 @@ var (
 	currentFont     uintptr // 当前使用的字体句柄
 	currentFontSize int      // 当前字体大小
 	fontMu          sync.Mutex // 保护字体对象的并发访问
+
+	// 数据源（主源: 新浪, 备用源: 腾讯）
+	primarySource   DataSource = &SinaDataSource{}
+	fallbackSource  DataSource = &TencentDataSource{Client: httpClient}
 )
 
 func u16(s string) *uint16 {
@@ -656,12 +660,12 @@ func refreshData() {
 	var data map[string]StockData
 	data = make(map[string]StockData)
 	if fetchAShare {
-		for k, v := range fetchSinaData(aShareCodes) {
+		for k, v := range fetchWithFallback(primarySource, fallbackSource, aShareCodes) {
 			data[k] = v
 		}
 	}
 	if fetchHK {
-		for k, v := range fetchSinaData(hkCodes) {
+		for k, v := range fetchWithFallback(primarySource, fallbackSource, hkCodes) {
 			data[k] = v
 		}
 	}
