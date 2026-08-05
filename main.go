@@ -194,17 +194,6 @@ type StockItem struct {
 	Name string `json:"name"`
 }
 
-// 黄金 API 响应结构
-type GoldResponse struct {
-	Metals []GoldMetal `json:"metals"`
-}
-
-type GoldMetal struct {
-	Name      string `json:"name"`
-	SellPrice string `json:"sell_price"`
-	TodayPrice string `json:"today_price"`
-}
-
 type StockData struct {
 	Name      string
 	Price     float64
@@ -335,7 +324,6 @@ func defaultConfig() Config {
 		{Code: "sz399001", Name: "深证成指"},
 		{Code: "sh000300", Name: "沪深300"},
 		{Code: "hf_XAU", Name: "伦敦金"},
-		{Code: "gold_rmb", Name: "黄金(人民币)"},
 	}
 	w, h := calcSize(len(stocks), 18)
 	return Config{
@@ -452,38 +440,6 @@ func isHKTradingTime() bool {
 	return (min >= 9*60+30 && min < 12*60) || (min >= 13*60 && min < 16*60)
 }
 
-func isGoldTradingTime() bool {
-	configMu.RLock()
-	skip := config.SkipNonTradingHours
-	configMu.RUnlock()
-	if skip == nil || !*skip {
-		return true
-	}
-	now := time.Now()
-	wd := now.Weekday()
-	if wd == time.Saturday {
-		return false
-	}
-	if wd == time.Sunday {
-		h := now.Hour()
-		if h < 7 {
-			return false
-		}
-	}
-	h, m := now.Hour(), now.Minute()
-	min := h*60 + m
-	if wd == time.Friday {
-		if min >= 7*60 {
-			return true
-		}
-		return min < 6*60
-	}
-	if min >= 7*60 {
-		return true
-	}
-	return min < 6*60
-}
-
 // fetchWithRetry 执行 HTTP 请求，支持指数退避重试。
 // totalTimeout 限制所有尝试的总耗时；返回的 Response.Body 由调用方负责关闭。
 func fetchWithRetry(reqFunc func() (*http.Response, error), maxRetries int, totalTimeout time.Duration) (*http.Response, error) {
@@ -514,39 +470,6 @@ func fetchWithRetry(reqFunc func() (*http.Response, error), maxRetries int, tota
 		// 5xx 服务端错误继续重试
 	}
 	return nil, fmt.Errorf("after %d retries: %w", maxRetries, lastErr)
-}
-
-func fetchGoldPrice() StockData {
-	var sd StockData
-	reqFunc := func() (*http.Response, error) {
-		return httpClient.Get("https://tmini.net/api/gold-price?type=json")
-	}
-	resp, err := fetchWithRetry(reqFunc, 2, 15*time.Second)
-	if err != nil {
-		return sd
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return sd
-	}
-	var gr GoldResponse
-	if err := json.Unmarshal(body, &gr); err != nil || len(gr.Metals) == 0 {
-		return sd
-	}
-	// 取第一个品种（今日金价）
-	m := gr.Metals[0]
-	if m.TodayPrice == "" {
-		return sd // API 返回空价格，视为无效数据
-	}
-	todayPrice, err := strconv.ParseFloat(m.TodayPrice, 64)
-	if err != nil || todayPrice <= 0 {
-		return sd // 价格解析失败或非正数，视为无效数据
-	}
-	sd.Name = "黄金(人民币)"
-	sd.Price = todayPrice
-	// 该 API 不提供昨日价格，无法计算真实涨跌幅
-	return sd
 }
 
 func fetchSinaData(codes []string) map[string]StockData {
@@ -630,12 +553,9 @@ func refreshData() {
 
 	var aShareCodes []string
 	var hkCodes []string
-	var goldIndices []int
 	nameMap := make(map[string]string)
-	for i, s := range stocks {
+	for _, s := range stocks {
 		switch {
-		case s.Code == "gold_rmb":
-			goldIndices = append(goldIndices, i)
 		case strings.HasPrefix(s.Code, "rt_hk"):
 			hkCodes = append(hkCodes, s.Code)
 			nameMap[s.Code] = s.Name
@@ -647,13 +567,11 @@ func refreshData() {
 
 	fetchAShare := len(aShareCodes) > 0 && isAShareTradingTime()
 	fetchHK := len(hkCodes) > 0 && isHKTradingTime()
-	fetchGold := len(goldIndices) > 0 && isGoldTradingTime()
-	if !fetchAShare && !fetchHK && !fetchGold {
+	if !fetchAShare && !fetchHK {
 		return
 	}
 
 	var data map[string]StockData
-	var goldData StockData
 	data = make(map[string]StockData)
 	if fetchAShare {
 		for k, v := range fetchSinaData(aShareCodes) {
@@ -665,12 +583,7 @@ func refreshData() {
 			data[k] = v
 		}
 	}
-	if fetchGold {
-		goldData = fetchGoldPrice()
-	}
-	sinaOK := len(data) > 0
-	goldOK := fetchGold && goldData.Price > 0
-	if !sinaOK && !goldOK {
+	if len(data) == 0 {
 		return
 	}
 
@@ -690,10 +603,6 @@ func refreshData() {
 
 	for i, s := range stocks {
 		switch {
-		case s.Code == "gold_rmb":
-			if fetchGold {
-				newStocks[i] = goldData
-			}
 		case strings.HasPrefix(s.Code, "rt_hk"):
 			if fetchHK {
 				if sd, ok := data[s.Code]; ok {
@@ -716,7 +625,7 @@ func refreshData() {
 	}
 	stockMu.Lock()
 	stockData = newStocks
-	lastFetchOK = sinaOK || goldOK
+	lastFetchOK = len(data) > 0
 	stockMu.Unlock()
 	select {
 	case <-appDone:
