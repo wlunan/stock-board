@@ -82,9 +82,10 @@ var (
 )
 
 const (
-	WS_EX_LAYERED    = 0x00080000
-	WS_EX_TOPMOST    = 0x00000008
-	WS_EX_TOOLWINDOW = 0x00000080
+	WS_EX_LAYERED     = 0x00080000
+	WS_EX_TOPMOST     = 0x00000008
+	WS_EX_TOOLWINDOW  = 0x00000080
+	WS_EX_TRANSPARENT = 0x00000020
 	WS_POPUP         = 0x80000000
 	WS_VISIBLE       = 0x10000000
 	WS_THICKFRAME    = 0x00040000
@@ -119,7 +120,8 @@ const (
 	MF_SEPARATOR     = 0x00000800
 	WM_REFRESH_DONE  = WM_USER + 1
 	WM_HOTKEY        = 0x0312
-	HOTKEY_TOGGLE_ID = 1
+	HOTKEY_TOGGLE_ID      = 1
+	HOTKEY_PASSTHROUGH_ID = 2
 	MENU_TOPMOST     = 40001
 	MENU_OPACITY_UP  = 40002
 	MENU_OPACITY_DOWN= 40003
@@ -134,7 +136,8 @@ const (
 	MENU_FONT_SIZE  = 40012
 	MENU_TRAY_SHOW  = 40020
 	MENU_TRAY_EXIT  = 40021
-	MENU_AUTO_START = 40022
+	MENU_AUTO_START    = 40022
+	MENU_CLICKTHROUGH  = 40023
 	SWP_NOSIZE      = 0x0001
 	SWP_NOMOVE      = 0x0002
 	SWP_NOZORDER    = 0x0004
@@ -246,7 +249,9 @@ type Config struct {
 	FontSize        int         `json:"font_size"`        // 字体大小，默认 18
 	SkipNonTradingHours *bool   `json:"skip_non_trading_hours,omitempty"` // true=非交易时段不刷新(默认), false=始终刷新
 	HotkeyToggle        string  `json:"hotkey_toggle,omitempty"`          // 显示/隐藏快捷键，默认 "Ctrl+Shift+H"
-	AutoStart           bool    `json:"auto_start,omitempty"`             // 开机自启动
+	HotkeyPassthrough   string  `json:"hotkey_passthrough,omitempty"`    // 鼠标穿透快捷键，默认 "Ctrl+Shift+T"
+	ClickThrough        bool    `json:"click_through,omitempty"`         // 鼠标穿透模式
+	AutoStart           bool    `json:"auto_start,omitempty"`            // 开机自启动
 }
 
 var (
@@ -370,6 +375,20 @@ func registerGlobalHotkey(hwnd uintptr, hotkeyStr string) {
 // unregisterGlobalHotkey 注销全局快捷键
 func unregisterGlobalHotkey(hwnd uintptr) {
 	pUnregisterHotKey.Call(hwnd, HOTKEY_TOGGLE_ID)
+}
+
+// registerPassthroughHotkey 注册穿透模式快捷键
+func registerPassthroughHotkey(hwnd uintptr, hotkeyStr string) {
+	mod, vk, ok := parseHotkey(hotkeyStr)
+	if !ok {
+		return
+	}
+	pRegisterHotKey.Call(hwnd, HOTKEY_PASSTHROUGH_ID, uintptr(mod), uintptr(vk))
+}
+
+// unregisterPassthroughHotkey 注销穿透模式快捷键
+func unregisterPassthroughHotkey(hwnd uintptr) {
+	pUnregisterHotKey.Call(hwnd, HOTKEY_PASSTHROUGH_ID)
 }
 
 func getConfigPath() string {
@@ -821,6 +840,9 @@ func reloadConfigIfChanged() bool {
 			fileCfg.SkipNonTradingHours = &v
 		}
 	}
+	if fileCfg.HotkeyPassthrough == "" {
+		fileCfg.HotkeyPassthrough = config.HotkeyPassthrough
+	}
 	config = fileCfg
 	configMu.Unlock()
 	configMTime = fi.ModTime()
@@ -867,10 +889,14 @@ func updateWindowStyle() {
 	configMu.RLock()
 	topMost := config.TopMost
 	opacity := config.Opacity
+	clickThrough := config.ClickThrough
 	configMu.RUnlock()
 	exStyle := WS_EX_LAYERED | WS_EX_TOOLWINDOW
 	if topMost {
 		exStyle |= WS_EX_TOPMOST
+	}
+	if clickThrough {
+		exStyle |= WS_EX_TRANSPARENT
 	}
 	pSetWindowLongW.Call(uintptr(hwnd), uintptr(^uintptr(19)), uintptr(exStyle))
 	pSetLayeredWindow.Call(uintptr(hwnd), 0, uintptr(opacity), LWA_ALPHA)
@@ -1112,6 +1138,7 @@ func showMenu() {
 	configMu.RLock()
 	topMost := config.TopMost
 	colorMode := config.ColorMode
+	clickThrough := config.ClickThrough
 	configMu.RUnlock()
 	menu, _, _ := pCreatePopupMenu.Call()
 	topText := "\u7f6e\u9876: \u5173"
@@ -1119,6 +1146,13 @@ func showMenu() {
 		topText = "\u7f6e\u9876: \u5f00"
 	}
 	pAppendMenuW.Call(menu, MF_STRING, MENU_TOPMOST, uintptr(unsafe.Pointer(u16(topText))))
+	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
+	// \u9f20\u6807\u7a7f\u900f\u6a21\u5f0f\u5f00\u5173
+	clickThroughText := "\u9f20\u6807\u7a7f\u900f: \u5173"
+	if clickThrough {
+		clickThroughText = "\u9f20\u6807\u7a7f\u900f: \u5f00"
+	}
+	pAppendMenuW.Call(menu, MF_STRING, MENU_CLICKTHROUGH, uintptr(unsafe.Pointer(u16(clickThroughText))))
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	pAppendMenuW.Call(menu, MF_STRING, MENU_OPACITY_SET, uintptr(unsafe.Pointer(u16("\u900f\u660e\u5ea6..."))))
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
@@ -1142,6 +1176,13 @@ func showMenu() {
 	}
 	hotkeyLabel := fmt.Sprintf("\u5feb\u6377\u952e: %s (\u663e\u793a/\u9690\u85cf)", hotkeyStr)
 	pAppendMenuW.Call(menu, 0x00000003, 0, uintptr(unsafe.Pointer(u16(hotkeyLabel)))) // MF_GRAYED|MF_STRING
+	// \u663e\u793a\u7a7f\u900f\u5feb\u6377\u952e\u63d0\u793a
+	passthroughStr := "Ctrl+Shift+T"
+	if config.HotkeyPassthrough != "" {
+		passthroughStr = config.HotkeyPassthrough
+	}
+	passthroughLabel := fmt.Sprintf("\u5feb\u6377\u952e: %s (\u7a7f\u900f\u5207\u6362)", passthroughStr)
+	pAppendMenuW.Call(menu, 0x00000003, 0, uintptr(unsafe.Pointer(u16(passthroughLabel)))) // MF_GRAYED|MF_STRING
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	// \u5f00\u673a\u81ea\u542f\u52a8\u5f00\u5173
 	autoStartText := "\u5f00\u673a\u81ea\u542f\u52a8: \u5173"
@@ -1239,6 +1280,15 @@ func toggleWindowVisibility() {
 	}
 }
 
+// toggleClickThrough 切换鼠标穿透模式
+func toggleClickThrough() {
+	configMu.Lock()
+	config.ClickThrough = !config.ClickThrough
+	configMu.Unlock()
+	updateWindowStyle()
+	saveConfig()
+}
+
 // showTrayMenu 显示托盘右键菜单
 func showTrayMenu() {
 	menu, _, _ := pCreatePopupMenu.Call()
@@ -1270,6 +1320,13 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		// 让非客户区尺寸为零，消除白色边框（WS_THICKFRAME 拖拽缩放仍生效）
 		return 0
 	case WM_NCHITTEST:
+		// 穿透模式下所有鼠标事件传递给下层窗口
+		configMu.RLock()
+		isClickThrough := config.ClickThrough
+		configMu.RUnlock()
+		if isClickThrough {
+			return 4294967295 // HTTRANSPARENT (-1 as uint32)
+		}
 		// WM_NCCALCSIZE 清零后系统 resize 失效，手动检测边缘/角落
 		var pt POINT
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -1510,11 +1567,16 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				configMu.Unlock()
 				saveConfig()
 			}
+		case MENU_CLICKTHROUGH:
+			toggleClickThrough()
 		}
 		return 0
 	case WM_HOTKEY:
-		if wParam == HOTKEY_TOGGLE_ID {
+		switch wParam {
+		case HOTKEY_TOGGLE_ID:
 			toggleWindowVisibility()
+		case HOTKEY_PASSTHROUGH_ID:
+			toggleClickThrough()
 		}
 		return 0
 	case WM_EXITSIZEMOVE:
@@ -1530,7 +1592,8 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		saveConfig()
 		return 0
 	case WM_DESTROY:
-		unregisterGlobalHotkey(uintptr(hwnd)) // 注销全局快捷键
+		unregisterGlobalHotkey(uintptr(hwnd))   // 注销全局快捷键
+		unregisterPassthroughHotkey(uintptr(hwnd)) // 注销穿透快捷键
 		releaseFont() // 释放全局字体对象
 		removeTrayIcon()
 		stopOnce.Do(func() { close(appDone) })
@@ -1615,11 +1678,16 @@ func main() {
 	// 注册全局快捷键
 	configMu.RLock()
 	hotkeyStr := config.HotkeyToggle
+	passthroughStr := config.HotkeyPassthrough
 	configMu.RUnlock()
 	if hotkeyStr == "" {
 		hotkeyStr = "Ctrl+Shift+H"
 	}
+	if passthroughStr == "" {
+		passthroughStr = "Ctrl+Shift+T"
+	}
 	registerGlobalHotkey(uintptr(hwnd), hotkeyStr)
+	registerPassthroughHotkey(uintptr(hwnd), passthroughStr)
 
 	// 初始化全局字体对象
 	configMu.RLock()
