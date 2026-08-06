@@ -138,6 +138,7 @@ const (
 	MENU_TRAY_EXIT  = 40021
 	MENU_AUTO_START    = 40022
 	MENU_CLICKTHROUGH  = 40023
+	MENU_ADD_STOCK     = 40024
 	SWP_NOSIZE      = 0x0001
 	SWP_NOMOVE      = 0x0002
 	SWP_NOZORDER    = 0x0004
@@ -160,6 +161,13 @@ const (
 	NIIF_INFO        = 0x00000001 // 信息图标
 	NIIF_WARNING     = 0x00000002 // 警告图标
 	NIIF_ERROR       = 0x00000003 // 错误图标
+
+	// 搜索对话框控件 ID
+	SEARCH_EDIT     = 3001
+	SEARCH_LIST     = 3002
+	SEARCH_BTN_ADD  = 3003
+	SEARCH_BTN_CANCEL = 3004
+	SEARCH_BTN_SEARCH = 3005
 )
 
 type WNDCLASSEXW struct {
@@ -208,6 +216,12 @@ type StockItem struct {
 	Name        string  `json:"name"`
 	AlertUpPct  float64 `json:"alert_up_pct,omitempty"`  // 涨幅预警阈值（百分比），如 3.0 表示涨幅超过 3% 时触发
 	AlertDownPct float64 `json:"alert_down_pct,omitempty"` // 跌幅预警阈值（百分比），如 -3.0 表示跌幅超过 3% 时触发
+}
+
+// StockSearchResult 股票搜索结果
+type StockSearchResult struct {
+	Code string // 股票代码，如 sh600000
+	Name string // 股票名称，如 浦发银行
 }
 
 type StockData struct {
@@ -1134,6 +1148,225 @@ func inputFontSize(parent windows.Handle) int {
 	}
 }
 
+// searchStockDialog 弹出搜索对话框，让用户搜索并添加股票
+// 返回用户选择的股票代码，如果取消则返回空字符串
+func searchStockDialog(parent windows.Handle) string {
+	const (
+		dlgW, dlgH = 400, 350
+	)
+	resultCh := make(chan string, 1)
+
+	className := u16("StockBoardSearchDlg")
+	hInst, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
+
+	// 搜索结果列表（全局变量，用于回调中访问）
+	var searchResults []StockSearchResult
+	var selectedIdx int = -1
+
+	var wc WNDCLASSEXW
+	wc.CbSize = uint32(unsafe.Sizeof(wc))
+	wc.LpfnWndProc = windows.NewCallback(func(dlg windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
+		switch msg {
+		case 0x0111: // WM_COMMAND
+			ctrlID := uint32(wParam) & 0xFFFF
+			notifyCode := (uint32(wParam) >> 16) & 0xFFFF
+			switch ctrlID {
+			case SEARCH_BTN_SEARCH:
+				// 获取搜索关键词
+				hEdit, _, _ := pGetDlgItem.Call(uintptr(dlg), SEARCH_EDIT)
+				var buf [64]uint16
+				pGetWindowTextW.Call(hEdit, uintptr(unsafe.Pointer(&buf[0])), 64)
+				keyword := syscall.UTF16ToString(buf[:])
+				keyword = strings.TrimSpace(keyword)
+				if keyword == "" {
+					return 0
+				}
+				// 执行搜索
+				searchResults = searchStocks(keyword)
+				selectedIdx = -1
+				// 更新列表框
+				hList, _, _ := pGetDlgItem.Call(uintptr(dlg), SEARCH_LIST)
+				// 清空列表
+				pSendMessageW.Call(hList, 0x0184, 0, 0) // LB_RESETCONTENT
+				// 添加搜索结果
+				for _, s := range searchResults {
+					itemText := fmt.Sprintf("%s - %s", s.Code, s.Name)
+					pSendMessageW.Call(hList, 0x0180, 0, uintptr(unsafe.Pointer(u16(itemText)))) // LB_ADDSTRING
+				}
+			case SEARCH_BTN_ADD:
+				if selectedIdx >= 0 && selectedIdx < len(searchResults) {
+					resultCh <- searchResults[selectedIdx].Code
+					pDestroyWindow.Call(uintptr(dlg))
+				}
+			case SEARCH_BTN_CANCEL:
+				resultCh <- ""
+				pDestroyWindow.Call(uintptr(dlg))
+			case SEARCH_LIST:
+				if notifyCode == 1 { // LBN_SELCHANGE
+					hList, _, _ := pGetDlgItem.Call(uintptr(dlg), SEARCH_LIST)
+					curSel, _, _ := pSendMessageW.Call(hList, 0x0188, 0, 0) // LB_GETCURSEL
+					selectedIdx = int(curSel)
+				} else if notifyCode == 2 { // LBN_DBLCLK
+					// 双击直接添加
+					hList, _, _ := pGetDlgItem.Call(uintptr(dlg), SEARCH_LIST)
+					curSel, _, _ := pSendMessageW.Call(hList, 0x0188, 0, 0) // LB_GETCURSEL
+					idx := int(curSel)
+					if idx >= 0 && idx < len(searchResults) {
+						resultCh <- searchResults[idx].Code
+						pDestroyWindow.Call(uintptr(dlg))
+					}
+				}
+			}
+		case 0x0100: // WM_KEYDOWN
+			if wParam == 13 { // Enter键
+				// 触发搜索
+				hEdit, _, _ := pGetDlgItem.Call(uintptr(dlg), SEARCH_EDIT)
+				var buf [64]uint16
+				pGetWindowTextW.Call(hEdit, uintptr(unsafe.Pointer(&buf[0])), 64)
+				keyword := syscall.UTF16ToString(buf[:])
+				keyword = strings.TrimSpace(keyword)
+				if keyword == "" {
+					return 0
+				}
+				searchResults = searchStocks(keyword)
+				selectedIdx = -1
+				hList, _, _ := pGetDlgItem.Call(uintptr(dlg), SEARCH_LIST)
+				pSendMessageW.Call(hList, 0x0184, 0, 0) // LB_RESETCONTENT
+				for _, s := range searchResults {
+					itemText := fmt.Sprintf("%s - %s", s.Code, s.Name)
+					pSendMessageW.Call(hList, 0x0180, 0, uintptr(unsafe.Pointer(u16(itemText)))) // LB_ADDSTRING
+				}
+				return 0
+			}
+		case 0x0002: // WM_DESTROY
+			pPostQuitMessage.Call(0)
+			return 0
+		}
+		ret, _, _ := pDefWindowProcW.Call(uintptr(dlg), uintptr(msg), wParam, lParam)
+		return ret
+	})
+	wc.HInstance = windows.Handle(hInst)
+	wc.LpszClassName = className
+	wc.HbrBackground = windows.Handle(15 + 1)
+	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	// 居中计算
+	var prc RECT
+	pGetWindowRect.Call(uintptr(parent), uintptr(unsafe.Pointer(&prc)))
+	dx := (prc.Right - prc.Left - dlgW) / 2
+	dy := (prc.Bottom - prc.Top - dlgH) / 2
+
+	dlgRet, _, _ := pCreateWindowExW.Call(
+		0x00010000,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(u16("添加股票"))),
+		0x90C80000,
+		uintptr(prc.Left+dx), uintptr(prc.Top+dy), dlgW, dlgH,
+		uintptr(parent), 0, hInst, 0)
+	dlg := dlgRet
+
+	// 提示文字
+	pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("STATIC"))),
+		uintptr(unsafe.Pointer(u16("输入股票代码或名称搜索:"))),
+		0x50000000, 10, 10, 200, 20, dlg, 0, hInst, 0)
+
+	// 搜索输入框
+	editHwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("EDIT"))),
+		0,
+		0x50810000, // WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL
+		10, 35, 280, 24, dlg, uintptr(SEARCH_EDIT), hInst, 0)
+
+	// 搜索按钮
+	pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("BUTTON"))),
+		uintptr(unsafe.Pointer(u16("搜索"))),
+		0x50010000, 300, 35, 80, 24, dlg, uintptr(SEARCH_BTN_SEARCH), hInst, 0)
+
+	// 结果列表框
+	pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("LISTBOX"))),
+		0,
+		0x50810001, // WS_CHILD|WS_VISIBLE|WS_BORDER|WS_VSCROLL|LBS_NOTIFY
+		10, 65, 370, 200, dlg, uintptr(SEARCH_LIST), hInst, 0)
+
+	// 添加按钮
+	pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("BUTTON"))),
+		uintptr(unsafe.Pointer(u16("添加"))),
+		0x50010000, 120, 280, 80, 30, dlg, uintptr(SEARCH_BTN_ADD), hInst, 0)
+
+	// 取消按钮
+	pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("BUTTON"))),
+		uintptr(unsafe.Pointer(u16("取消"))),
+		0x50010000, 220, 280, 80, 30, dlg, uintptr(SEARCH_BTN_CANCEL), hInst, 0)
+
+	// 设置焦点到搜索框
+	pSetFocus.Call(editHwnd)
+
+	pShowWindow.Call(dlg, SW_SHOW)
+	pUpdateWindow.Call(dlg)
+
+	// 消息循环
+	var msg MSG
+	for {
+		ret, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if ret == 0 {
+			break
+		}
+		pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+	select {
+	case v := <-resultCh:
+		return v
+	default:
+		return ""
+	}
+}
+
+// addStock 添加股票到配置
+func addStock(code string) bool {
+	if code == "" {
+		return false
+	}
+	configMu.RLock()
+	stocks := config.Stocks
+	configMu.RUnlock()
+
+	// 检查是否已存在
+	for _, s := range stocks {
+		if s.Code == code {
+			return false // 已存在
+		}
+	}
+
+	// 获取股票名称（通过搜索结果或使用代码作为名称）
+	name := code
+	// 尝试从搜索结果获取名称
+	searchResults := searchStocks(code)
+	for _, r := range searchResults {
+		if r.Code == code {
+			name = r.Name
+			break
+		}
+	}
+
+	// 添加到配置
+	configMu.Lock()
+	config.Stocks = append(config.Stocks, StockItem{Code: code, Name: name})
+	configMu.Unlock()
+
+	// 重新计算窗口大小
+	configMu.RLock()
+	w, h := calcSize(len(config.Stocks), config.FontSize)
+	configMu.RUnlock()
+	configMu.Lock()
+	config.Width = w
+	config.Height = h
+	configMu.Unlock()
+
+	pSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER|SWP_SHOWWINDOW)
+	saveConfig()
+	return true
+}
+
 func showMenu() {
 	configMu.RLock()
 	topMost := config.TopMost
@@ -1168,6 +1401,7 @@ func showMenu() {
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	pAppendMenuW.Call(menu, MF_STRING, MENU_REFRESH, uintptr(unsafe.Pointer(u16("\u5237\u65b0"))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_SETTINGS, uintptr(unsafe.Pointer(u16("\u7f16\u8f91\u80a1\u7968..."))))
+	pAppendMenuW.Call(menu, MF_STRING, MENU_ADD_STOCK, uintptr(unsafe.Pointer(u16("\u6dfb\u52a0\u80a1\u7968..."))))
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	// \u663e\u793a\u5168\u5c40\u5feb\u6377\u952e\u63d0\u793a
 	hotkeyStr := "Ctrl+Shift+H"
@@ -1287,6 +1521,62 @@ func toggleClickThrough() {
 	configMu.Unlock()
 	updateWindowStyle()
 	saveConfig()
+}
+
+// searchStocks 调用东方财富搜索API，返回匹配的股票列表
+func searchStocks(keyword string) []StockSearchResult {
+	if keyword == "" {
+		return nil
+	}
+	url := fmt.Sprintf("https://searchapi.eastmoney.com/bussiness/Web/GetCMSSearchResult?type=8192&pageindex=1&pagesize=10&keyword=%s", keyword)
+	reqFunc := func() (*http.Response, error) {
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Referer", "https://www.eastmoney.com")
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		return httpClient.Do(req)
+	}
+	resp, err := fetchWithRetry(reqFunc, 1, 5*time.Second)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil
+	}
+	// 解析JSON响应
+	var result struct {
+		IsSuccess bool `json:"IsSuccess"`
+		Result    struct {
+			Docs []struct {
+				Code string `json:"Code"`
+				Name string `json:"Name"`
+				Type string `json:"Type"`
+			} `json:"Docs"`
+		} `json:"Result"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil || !result.IsSuccess {
+		return nil
+	}
+	var stocks []StockSearchResult
+	for _, doc := range result.Result.Docs {
+		// 只保留股票类型（Type=1为股票，Type=2为指数等）
+		code := doc.Code
+		// 东方财富返回的代码可能需要添加市场前缀
+		if len(code) == 6 {
+			// 判断市场：6开头为上海，其他为深圳
+			if code[0] == '6' {
+				code = "sh" + code
+			} else {
+				code = "sz" + code
+			}
+		}
+		stocks = append(stocks, StockSearchResult{Code: code, Name: doc.Name})
+	}
+	return stocks
 }
 
 // showTrayMenu 显示托盘右键菜单
@@ -1569,6 +1859,16 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 		case MENU_CLICKTHROUGH:
 			toggleClickThrough()
+		case MENU_ADD_STOCK:
+			go func() {
+				code := searchStockDialog(hwnd)
+				if code != "" {
+					if addStock(code) {
+						// 添加成功，刷新数据
+						go refreshData()
+					}
+				}
+			}()
 		}
 		return 0
 	case WM_HOTKEY:
