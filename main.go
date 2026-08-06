@@ -134,6 +134,7 @@ const (
 	MENU_FONT_SIZE  = 40012
 	MENU_TRAY_SHOW  = 40020
 	MENU_TRAY_EXIT  = 40021
+	MENU_AUTO_START = 40022
 	SWP_NOSIZE      = 0x0001
 	SWP_NOMOVE      = 0x0002
 	SWP_NOZORDER    = 0x0004
@@ -245,6 +246,7 @@ type Config struct {
 	FontSize        int         `json:"font_size"`        // 字体大小，默认 18
 	SkipNonTradingHours *bool   `json:"skip_non_trading_hours,omitempty"` // true=非交易时段不刷新(默认), false=始终刷新
 	HotkeyToggle        string  `json:"hotkey_toggle,omitempty"`          // 显示/隐藏快捷键，默认 "Ctrl+Shift+H"
+	AutoStart           bool    `json:"auto_start,omitempty"`             // 开机自启动
 }
 
 var (
@@ -1141,6 +1143,13 @@ func showMenu() {
 	hotkeyLabel := fmt.Sprintf("\u5feb\u6377\u952e: %s (\u663e\u793a/\u9690\u85cf)", hotkeyStr)
 	pAppendMenuW.Call(menu, 0x00000003, 0, uintptr(unsafe.Pointer(u16(hotkeyLabel)))) // MF_GRAYED|MF_STRING
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
+	// \u5f00\u673a\u81ea\u542f\u52a8\u5f00\u5173
+	autoStartText := "\u5f00\u673a\u81ea\u542f\u52a8: \u5173"
+	if config.AutoStart {
+		autoStartText = "\u5f00\u673a\u81ea\u542f\u52a8: \u5f00"
+	}
+	pAppendMenuW.Call(menu, MF_STRING, MENU_AUTO_START, uintptr(unsafe.Pointer(u16(autoStartText))))
+	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	pAppendMenuW.Call(menu, MF_STRING, MENU_TRAY_SHOW, uintptr(unsafe.Pointer(u16("\u6700\u5c0f\u5316\u5230\u6258\u76d8"))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_ABOUT, uintptr(unsafe.Pointer(u16("\u5173\u4e8e"))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_EXIT, uintptr(unsafe.Pointer(u16("\u9000\u51fa"))))
@@ -1487,6 +1496,20 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			pMessageBoxW.Call(uintptr(hwnd),
 				uintptr(unsafe.Pointer(u16("Stock Board v1.3\n作者: lunan\nhttps://github.com/wlunan/stock-board"))),
 				uintptr(unsafe.Pointer(u16("关于"))), 0)
+		case MENU_AUTO_START:
+			configMu.Lock()
+			config.AutoStart = !config.AutoStart
+			err := setAutoStart(config.AutoStart)
+			if err != nil {
+				config.AutoStart = !config.AutoStart // 回滚
+				configMu.Unlock()
+				pMessageBoxW.Call(uintptr(hwnd),
+					uintptr(unsafe.Pointer(u16("设置开机自启动失败: "+err.Error()))),
+					uintptr(unsafe.Pointer(u16("错误"))), 0)
+			} else {
+				configMu.Unlock()
+				saveConfig()
+			}
 		}
 		return 0
 	case WM_HOTKEY:
@@ -1543,6 +1566,18 @@ func main() {
 	runtime.LockOSThread()
 	alertTriggered = make(map[string]bool)
 	loadConfig()
+	// 同步开机自启动状态：确保 config 与注册表一致
+	configMu.RLock()
+	autoStart := config.AutoStart
+	configMu.RUnlock()
+	registryHasAutoStart := isAutoStartEnabled()
+	if autoStart && !registryHasAutoStart {
+		// config 启用但注册表未注册 → 补注册
+		setAutoStart(true)
+	} else if !autoStart && registryHasAutoStart {
+		// config 未启用但注册表有 → 清理
+		setAutoStart(false)
+	}
 	className := u16("StockBoardV4")
 	windowTitle := u16("Stock Board")
 	hInst, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
