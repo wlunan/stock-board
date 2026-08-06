@@ -79,6 +79,15 @@ var (
 	// 系统托盘
 	pShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
 	pLoadIconW        = user32.NewProc("LoadIconW")
+
+	// 剪贴板操作
+	pOpenClipboard    = user32.NewProc("OpenClipboard")
+	pCloseClipboard   = user32.NewProc("CloseClipboard")
+	pEmptyClipboard   = user32.NewProc("EmptyClipboard")
+	pSetClipboardData = user32.NewProc("SetClipboardData")
+	pGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
+	pGlobalLock       = kernel32.NewProc("GlobalLock")
+	pGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
 )
 
 const (
@@ -139,6 +148,12 @@ const (
 	MENU_AUTO_START    = 40022
 	MENU_CLICKTHROUGH  = 40023
 	MENU_ADD_STOCK     = 40024
+	MENU_COPY_CLIPBOARD = 40025
+
+	// 剪贴板常量
+	CF_UNICODETEXT = 13
+	GMEM_MOVEABLE  = 0x0002
+
 	SWP_NOSIZE      = 0x0001
 	SWP_NOMOVE      = 0x0002
 	SWP_NOZORDER    = 0x0004
@@ -1402,6 +1417,7 @@ func showMenu() {
 	pAppendMenuW.Call(menu, MF_STRING, MENU_REFRESH, uintptr(unsafe.Pointer(u16("\u5237\u65b0"))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_SETTINGS, uintptr(unsafe.Pointer(u16("\u7f16\u8f91\u80a1\u7968..."))))
 	pAppendMenuW.Call(menu, MF_STRING, MENU_ADD_STOCK, uintptr(unsafe.Pointer(u16("\u6dfb\u52a0\u80a1\u7968..."))))
+	pAppendMenuW.Call(menu, MF_STRING, MENU_COPY_CLIPBOARD, uintptr(unsafe.Pointer(u16("\u590d\u5236\u884c\u60c5\u5230\u526a\u8d34\u677f"))))
 	pAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	// \u663e\u793a\u5168\u5c40\u5feb\u6377\u952e\u63d0\u793a
 	hotkeyStr := "Ctrl+Shift+H"
@@ -1521,6 +1537,71 @@ func toggleClickThrough() {
 	configMu.Unlock()
 	updateWindowStyle()
 	saveConfig()
+}
+
+// copyAllStocksToClipboard 将所有股票行情数据复制到剪贴板
+func copyAllStocksToClipboard() {
+	configMu.RLock()
+	stocks := config.Stocks
+	configMu.RUnlock()
+
+	stockMu.RLock()
+	defer stockMu.RUnlock()
+
+	var sb strings.Builder
+	for i, stock := range stocks {
+		if i < len(stockData) && stockData[i].Name != "" {
+			sb.WriteString(fmt.Sprintf("%s\t%s\t%.2f\t%.2f%%\n",
+				stockData[i].Name, stock.Code, stockData[i].Price, stockData[i].ChangePct))
+		} else {
+			sb.WriteString(fmt.Sprintf("%s\t%s\t--\t--\n",
+				stock.Name, stock.Code))
+		}
+	}
+
+	text := sb.String()
+	if text == "" {
+		return
+	}
+
+	// 复制到剪贴板
+	copyToClipboard(text)
+}
+
+// copyToClipboard 将文本复制到系统剪贴板
+func copyToClipboard(text string) {
+	// 转换为 UTF-16
+	utf16Text, err := windows.UTF16FromString(text)
+	if err != nil {
+		return
+	}
+	bufSize := len(utf16Text) * 2
+
+	// 分配全局内存
+	hMem, _, _ := pGlobalAlloc.Call(GMEM_MOVEABLE, uintptr(bufSize))
+	if hMem == 0 {
+		return
+	}
+
+	// 锁定内存并复制数据
+	pMem, _, _ := pGlobalLock.Call(hMem)
+	if pMem == 0 {
+		pGlobalUnlock.Call(hMem)
+		return
+	}
+	copy((*[1 << 20]byte)(unsafe.Pointer(pMem))[:bufSize:bufSize], (*(*[1 << 20]byte)(unsafe.Pointer(&utf16Text[0])))[:bufSize:bufSize])
+	pGlobalUnlock.Call(hMem)
+
+	// 打开剪贴板
+	ret, _, _ := pOpenClipboard.Call(uintptr(hwnd))
+	if ret == 0 {
+		return
+	}
+	defer pCloseClipboard.Call()
+
+	// 清空剪贴板并设置数据
+	pEmptyClipboard.Call()
+	pSetClipboardData.Call(CF_UNICODETEXT, hMem)
 }
 
 // searchStocks 调用东方财富搜索API，返回匹配的股票列表
@@ -1869,6 +1950,8 @@ func wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 					}
 				}
 			}()
+		case MENU_COPY_CLIPBOARD:
+			copyAllStocksToClipboard()
 		}
 		return 0
 	case WM_HOTKEY:
